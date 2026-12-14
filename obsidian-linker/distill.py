@@ -5,7 +5,7 @@ logs → knowledge 昇華スクリプト
 そこから「後で効く知見」だけを抜き出して knowledge/ に置く。
 
 使い方:
-  python distill.py --week                  # 直近7日のログを週次ノートに昇華（定期実行用）
+  python distill.py --week                  # 前回の続き〜昨日のログを週次ノートに昇華（定期実行用）
   python distill.py --days 30               # 期間を指定
   python distill.py --topic "サイドカー"     # トピックで検索して昇華
   python distill.py --week --dry-run        # 生成物を表示するだけ（書き込まない）
@@ -34,7 +34,7 @@ SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 LOG_FILE = OUTPUT_DIR / "distill.log"
-# --week の前回実行日（対象期間の区切り）。ログやファイルから推測せず、ここに記録する。
+# --week で前回までに対象にした最終日（last_covered_date）。ログやファイルから推測せず、ここに記録する。
 STATE_FILE = SCRIPT_DIR / "distill_state.json"
 
 JST = timezone(timedelta(hours=9))
@@ -93,14 +93,16 @@ def save_state(state: dict):
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def week_range(today: date, last_run: date | None, days: int = 7) -> tuple[date, date]:
+def week_range(today: date, last_covered: date | None, days: int = 7) -> tuple[date, date]:
     """--week の対象期間（両端を含む日付）。
 
-    前回実行日の翌日 0:00 〜 今日 23:59:59。初回は今日を含む days 日間。
-    連続する実行で、すき間も重なりも出ない。
+    前回の対象最終日の翌日 〜 実行日の前日。初回は前日までの days 日間。
+    実行日当日は対象にしない（当日の夜に後から書かれるノートを取りこぼさないため）。
+    連続する実行で、すき間も重なりも出ない。start > end なら対象なし。
     """
-    start = last_run + timedelta(days=1) if last_run else today - timedelta(days=days - 1)
-    return start, today
+    end = today - timedelta(days=1)
+    start = last_covered + timedelta(days=1) if last_covered else end - timedelta(days=days - 1)
+    return start, end
 
 
 def collect_by_period(start: date, end: date):
@@ -229,7 +231,7 @@ def repair_links(body: str, notes):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--week", action="store_true", help="直近7日")
+    ap.add_argument("--week", action="store_true", help="前回の続き〜昨日（初回は昨日までの7日間）")
     ap.add_argument("--days", type=int)
     ap.add_argument("--topic")
     ap.add_argument("--dry-run", action="store_true")
@@ -255,19 +257,20 @@ def main():
         title = f"知見_{a.topic}_{start.strftime('%Y%m%d')}"
     else:
         if a.week:
-            last = state.get("last_week_run")
+            last = state.get("last_covered_date")
             try:
-                last_run = date.fromisoformat(last) if last else None
+                last_covered = date.fromisoformat(last) if last else None
             except ValueError:
-                log.warning(f"last_week_run の値が不正です（{last!r}）。初回扱いにします。")
-                last_run = None
-            if last_run and last_run >= today:
-                log.info(f"今日（{today}）は実行済みです。終了。")
+                log.warning(f"last_covered_date の値が不正です（{last!r}）。初回扱いにします。")
+                last_covered = None
+            p_start, p_end = week_range(today, last_covered)
+            if p_start > p_end:
+                log.info(f"{p_end} までは昇華済みです。終了。")
                 return
-            p_start, p_end = week_range(today, last_run)
             advance_state = not a.dry_run
         else:
-            p_start, p_end = today - timedelta(days=a.days - 1), today
+            p_end = today - timedelta(days=1)
+            p_start = p_end - timedelta(days=a.days - 1)
         notes = collect_by_period(p_start, p_end)
         n_days = (p_end - p_start).days + 1
         label = f"{p_start.strftime('%Y-%m-%d')}〜{p_end.strftime('%Y-%m-%d')}（{n_days}日間）の記録です。"
@@ -277,7 +280,7 @@ def main():
 
     def mark_done():
         if advance_state:
-            state["last_week_run"] = today.isoformat()
+            state["last_covered_date"] = p_end.isoformat()
             save_state(state)
 
     if not notes:
