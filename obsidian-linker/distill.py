@@ -131,20 +131,39 @@ def collect_by_topic(topic: str, limit: int = 25):
     return [(p, nd) for _, p, nd in hits[:limit]]
 
 
-def build_corpus(notes):
-    chunks, used, skipped = [], 0, 0
-    for p, nd in notes:
+def build_corpus(notes, stop_on_overflow: bool = False):
+    """(本文, 投入したノート, 短すぎて除いた件数, 上限で省いたノート) を返す。
+
+    stop_on_overflow=True（期間モード）では、TOTAL_CHARS を超えた時点で打ち切る。
+    さらに、最初に省いたノートと同じ日付の投入済みノートも省いた側へ戻し、日単位で次回に回す
+    （ただし、それで投入が0件になる＝1日分だけで上限を超える場合は、その日を途中で区切る）。
+    notes は日付の昇順であること。
+    """
+    pieces, used, too_short, overflow = [], 0, 0, []
+    for i, (p, nd) in enumerate(notes):
         body = read(p).strip()
         if len(body) < 200:
-            skipped += 1
+            too_short += 1
             continue
         piece = f"\n\n===== ノート: {p.stem} ({nd.strftime('%Y-%m-%d')} / {rel(p)}) =====\n{body[:PER_NOTE_CHARS]}"
         if used + len(piece) > TOTAL_CHARS:
-            skipped += 1
+            if stop_on_overflow:
+                overflow = list(notes[i:])
+                break
+            overflow.append((p, nd))
             continue
-        chunks.append(piece)
+        pieces.append((p, nd, piece))
         used += len(piece)
-    return "".join(chunks), skipped
+
+    if stop_on_overflow and overflow:
+        cut_day = overflow[0][1].date()
+        keep = [x for x in pieces if x[1].date() < cut_day]
+        if keep:
+            back = [(p, nd) for p, nd, _ in pieces if nd.date() >= cut_day]
+            overflow = back + overflow
+            pieces = keep
+    included = [(p, nd) for p, nd, _ in pieces]
+    return "".join(x[2] for x in pieces), included, too_short, overflow
 
 
 PROMPT = """あなたは、この人の仕事の記録を読んで「後で効く知見」だけを抜き出す編集者です。
@@ -288,25 +307,44 @@ def main():
         mark_done()
         return
 
-    corpus, skipped = build_corpus(notes)
+    corpus, included, too_short, overflow = build_corpus(notes, stop_on_overflow=not a.topic)
     if not corpus:
         log.info("内容のあるノートがありません。終了。")
         mark_done()
         return
-    log.info(f"対象 {len(notes)} 件（投入 {len(notes) - skipped} / 除外 {skipped}） / {len(corpus):,} 文字")
+    log.info(
+        f"対象 {len(notes)} 件（投入 {len(included)} / 短すぎ {too_short} / 上限で省略 {len(overflow)}）"
+        f" / {len(corpus):,} 文字"
+    )
 
-    body = repair_links(call_claude(corpus, label), notes)
+    if overflow and not a.topic:
+        # 省いたノートを次回に回すため、今回の扱いを「省いた最初の日の前日」までに縮める
+        first_left = overflow[0][1].date()
+        new_end = first_left - timedelta(days=1)
+        if new_end < p_start:
+            # 1日分だけで上限を超えた。ここで止めると永久に進まないので、その日で区切る
+            new_end = first_left
+            dropped = [p.stem for p, nd in overflow if nd.date() == first_left]
+            log.warning(f"  {first_left} の1日分だけで上限を超えたため、次のノートは昇華されません: {dropped}")
+        if new_end < p_end:
+            log.info(f"  上限のため今回は {new_end} までを扱い、{new_end + timedelta(days=1)} 以降は次回に回します")
+            p_end = new_end
+            n_days = (p_end - p_start).days + 1
+            label = f"{p_start.strftime('%Y-%m-%d')}〜{p_end.strftime('%Y-%m-%d')}（{n_days}日間）の記録です。"
+            title = f"知見_棚卸し_{start.strftime('%Y%m%d')}_{p_start.strftime('%m%d')}-{p_end.strftime('%m%d')}"
+
+    body = repair_links(call_claude(corpus, label), included)
 
     sources = "\n".join(
         f"- [[{p.stem}]] — {d.strftime('%Y-%m-%d')}（{rel(p).split('/')[0]}/）"
-        for p, d in sorted(notes, key=lambda x: -x[1].timestamp())
+        for p, d in sorted(included, key=lambda x: -x[1].timestamp())
     )
     doc = (
         f"---\ntitle: {title}\ntype: knowledge\n"
         f"created: {start.strftime('%Y-%m-%d')}\ntags: [knowledge, 昇華, 自動生成]\n---\n\n"
         f"# {title}\n\n"
         f"> `distill.py` が logs/dev/memo から自動抽出した知見です。{label}\n"
-        f"> 対象 {len(notes)} ノート。事実の裏取りは出典ノートで行ってください。\n\n"
+        f"> 対象 {len(included)} ノート。事実の裏取りは出典ノートで行ってください。\n\n"
         f"{body}\n\n---\n\n## 出典ノート\n\n{sources}\n"
     )
 
@@ -322,7 +360,7 @@ def main():
     mark_done()
     dur = (datetime.now(JST) - start).total_seconds()
     log.info(f"  ✅ 生成: knowledge/{out.name}")
-    log.info(f"=== 完了: {len(notes)}ノート → 1件 / {dur:.1f}秒 ===")
+    log.info(f"=== 完了: {len(included)}ノート → 1件 / {dur:.1f}秒 ===")
 
 
 if __name__ == "__main__":
