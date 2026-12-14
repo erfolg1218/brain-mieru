@@ -115,43 +115,89 @@ def write_related_section(path: Path, all_links: list[str], content_body: str):
     path.write_text(new_content, encoding="utf-8")
 
 
+# ── 使用量の集計 ──────────────────────────────────
+# キャッシュが効いているかは cache_read が伸びているかで判断する。
+# cache_read が常に0なら索引側に揺らぎが混じっている（＝毎回書き直している）。
+USAGE = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
+
+# Haiku 4.5 の単価（$/1Mトークン）。キャッシュ書き込みは1.25倍、読み出しは0.1倍。
+PRICE_IN, PRICE_OUT = 1.00, 5.00
+
+
+def _record_usage(u):
+    USAGE["input"] += getattr(u, "input_tokens", 0) or 0
+    USAGE["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
+    USAGE["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
+    USAGE["output"] += getattr(u, "output_tokens", 0) or 0
+
+
+def usage_summary() -> str:
+    cost = (
+        USAGE["input"] * PRICE_IN
+        + USAGE["cache_write"] * PRICE_IN * 1.25
+        + USAGE["cache_read"] * PRICE_IN * 0.10
+        + USAGE["output"] * PRICE_OUT
+    ) / 1_000_000
+    cached = USAGE["cache_read"]
+    total_in = USAGE["input"] + USAGE["cache_write"] + cached
+    rate = (cached / total_in * 100) if total_in else 0
+    return (
+        f"トークン: 入力{USAGE['input']:,} / キャッシュ書込{USAGE['cache_write']:,} / "
+        f"キャッシュ読出{USAGE['cache_read']:,} / 出力{USAGE['output']:,} "
+        f"（キャッシュ率 {rate:.0f}%） 概算 ${cost:.3f}"
+    )
+
+
 # ── Claude で関連ノート判定 ──────────────────────
+# プロンプトキャッシュの都合上、Vault索引（約18,000文字）は system 側に置き、
+# 全ノートで1バイトも変えない。索引から自分自身を除くと索引がノートごとに変わって
+# キャッシュが毎回外れるので、索引には全ノートを載せ、自分自身は結果側で弾く。
+def build_system_prompt(vault_index: list[str]) -> str:
+    """全ノート共通の固定プレフィックス。1回組み立てて使い回す。"""
+    index_lines = "\n".join(f"- {name}" for name in vault_index)
+    return (
+        "あなたはObsidian Vaultの司書です。"
+        "渡されたノートと強く関連する他のノートを、以下の索引の中から最大5件選びます。\n\n"
+        "判断基準：\n"
+        "- 同じトピック・案件・プロジェクトを扱っている\n"
+        "- 同じ人物・組織・製品が登場する\n"
+        "- 設計書 ⇔ 実装ログ、サマリー ⇔ 詳細のような補完関係\n\n"
+        "出力はJSON配列のみ。他の文章・説明・マークダウンは一切不要。\n"
+        "渡されたノート自身は選ばないこと。関連ノートが無ければ空配列 [] を返す。\n"
+        '例: ["ノート名1", "ノート名2"]\n\n'
+        "=== Vault内の全ノート名 ===\n" + index_lines
+    )
+
+
 def suggest_related_notes(
     client: anthropic.Anthropic,
     self_stem: str,
     file_content: str,
     vault_index: list[str],
+    system_prompt: str,
 ) -> list[str]:
-    """Claude API にノート内容と vault 一覧を渡して関連ノートを得る"""
+    """Claude API にノート内容を渡して関連ノートを得る（索引はキャッシュ済み）"""
     content_preview = file_content[:3500]
-    index_lines = "\n".join(f"- {name}" for name in vault_index if name != self_stem)
-
-    prompt = f"""以下はObsidian Vault内のノート「{self_stem}」の冒頭です。
-
-===ノート内容===
-{content_preview}
-===ここまで===
-
-以下はVault内の他の全ノート名です：
-{index_lines}
-
-上記ノートと強く関連する他のノートを最大5件まで選んでJSON配列だけで返してください。
-判断基準：
-- 同じトピック・案件・プロジェクトを扱っている
-- 同じ人物・組織・製品が登場する
-- 設計書 ⇔ 実装ログ、サマリー ⇔ 詳細のような補完関係
-
-関連ノートが無ければ空配列 [] を返してください。
-他の文章・説明・マークダウンは一切不要。JSON配列のみ。
-
-例: ["ノート名1", "ノート名2"]"""
 
     response = client.messages.create(
         model="claude-haiku-4-5-20251001",
         max_tokens=512,
-        messages=[{"role": "user", "content": prompt}],
+        system=[{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": {"type": "ephemeral"},
+        }],
+        messages=[{"role": "user", "content": (
+            f"ノート名：{self_stem}\n\n"
+            f"===ノート内容===\n{content_preview}\n===ここまで==="
+        )}],
     )
-    raw = response.content[0].text.strip()
+    _record_usage(response.usage)
+    # 現状のHaikuはthinkingブロックを返さないが、モデルを上げた瞬間に
+    # AttributeError で黙って死ぬので、最初から text ブロックだけ拾っておく。
+    raw = "\n".join(
+        b.text for b in response.content if getattr(b, "type", None) == "text"
+    ).strip()
 
     # JSON配列を抽出
     match = re.search(r"\[.*?\]", raw, re.DOTALL)
@@ -191,6 +237,8 @@ def main():
         return
 
     vault_index = [p.stem for p in all_files]
+    system_prompt = build_system_prompt(vault_index)
+    log.info(f"索引プレフィックス: {len(system_prompt):,} 文字（キャッシュ対象）")
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
     processed = 0
@@ -209,7 +257,9 @@ def main():
                 continue
 
             # Claude で関連ノートを取得
-            new_links = suggest_related_notes(client, path.stem, content, vault_index)
+            new_links = suggest_related_notes(
+                client, path.stem, content, vault_index, system_prompt
+            )
 
             if new_links:
                 existing, body = extract_existing_links(content)
@@ -240,6 +290,7 @@ def main():
 
     end = datetime.now(JST)
     duration = (end - start).total_seconds()
+    log.info(f"  {usage_summary()}")
     log.info(
         f"=== 完了: 処理{processed}件 / エラー{errors}件 / "
         f"リンク追加{added_total}件 / {duration:.1f}秒 ==="

@@ -1,0 +1,271 @@
+"""
+logs → knowledge 昇華スクリプト
+
+対話履歴（logs/）は溜まる一方で読み返されない。
+そこから「後で効く知見」だけを抜き出して knowledge/ に置く。
+
+使い方:
+  python distill.py --week                  # 直近7日のログを週次ノートに昇華（定期実行用）
+  python distill.py --days 30               # 期間を指定
+  python distill.py --topic "サイドカー"     # トピックで検索して昇華
+  python distill.py --week --dry-run        # 生成物を表示するだけ（書き込まない）
+
+出力先: Obsidian Vault の knowledge/
+"""
+
+import sys
+import io
+import os
+import re
+import argparse
+import logging
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+
+from dotenv import load_dotenv
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
+VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+KNOWLEDGE = VAULT / "knowledge"
+SCRIPT_DIR = Path(__file__).parent
+OUTPUT_DIR = SCRIPT_DIR / "output"
+OUTPUT_DIR.mkdir(exist_ok=True)
+LOG_FILE = OUTPUT_DIR / "distill.log"
+
+JST = timezone(timedelta(hours=9))
+SOURCE_DIRS = ["logs", "dev", "memo"]
+MODEL = "claude-sonnet-5"
+
+# 1ログあたりの投入上限と、1回のリクエストに詰める合計上限（文字数）
+PER_NOTE_CHARS = 3000
+TOTAL_CHARS = 120_000
+
+load_dotenv(SCRIPT_DIR.parent / "x-briefing" / ".env")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler()],
+)
+log = logging.getLogger("distill")
+
+DATE_IN_NAME = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])")
+
+
+def read(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def rel(p: Path) -> str:
+    return p.relative_to(VAULT).as_posix()
+
+
+def note_date(path: Path) -> datetime:
+    """mtime はリンク付与で書き換わるので、ファイル名の日付を優先する。"""
+    m = DATE_IN_NAME.search(path.stem)
+    if m:
+        try:
+            return datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=JST)
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(path.stat().st_ctime, JST)
+
+
+def collect_by_period(days: int):
+    cutoff = datetime.now(JST) - timedelta(days=days)
+    out = []
+    for d in SOURCE_DIRS:
+        for p in (VAULT / d).rglob("*.md"):
+            nd = note_date(p)
+            if nd >= cutoff:
+                out.append((p, nd))
+    return sorted(out, key=lambda x: x[1])
+
+
+def collect_by_topic(topic: str, limit: int = 25):
+    hits = []
+    for d in SOURCE_DIRS:
+        for p in (VAULT / d).rglob("*.md"):
+            t = read(p)
+            score = p.stem.lower().count(topic.lower()) * 10 + t.lower().count(topic.lower())
+            if score:
+                hits.append((score, p, note_date(p)))
+    hits.sort(key=lambda x: -x[0])
+    return [(p, nd) for _, p, nd in hits[:limit]]
+
+
+def build_corpus(notes):
+    chunks, used, skipped = [], 0, 0
+    for p, nd in notes:
+        body = read(p).strip()
+        if len(body) < 200:
+            skipped += 1
+            continue
+        piece = f"\n\n===== ノート: {p.stem} ({nd.strftime('%Y-%m-%d')} / {rel(p)}) =====\n{body[:PER_NOTE_CHARS]}"
+        if used + len(piece) > TOTAL_CHARS:
+            skipped += 1
+            continue
+        chunks.append(piece)
+        used += len(piece)
+    return "".join(chunks), skipped
+
+
+PROMPT = """あなたは、この人の仕事の記録を読んで「後で効く知見」だけを抜き出す編集者です。
+
+以下は Obsidian Vault の対話履歴・設計書・メモです。{label}
+
+===資料ここから==={corpus}
+===資料ここまで===
+
+これを読んで、**後から読み返す価値のある知見だけ**を Markdown で書き出してください。
+
+## 絶対に守ること
+- **経緯の要約は書かない。** 「〜を実施した」「〜が完了した」のような作業報告は不要。
+- 抜き出すのは「**次に同じ場面が来たとき役に立つこと**」だけ。
+- 資料に書いていないことは書かない。推測で補わない。
+- 各項目の末尾に出典を `[[ノート名]]` の形で必ず付ける（ノート名は上の「ノート:」の値をそのまま使う）。
+- 該当する内容が資料に無いセクションは、見出しごと省略してよい。
+
+## 出力する見出し（該当するものだけ）
+
+### 決まったこと
+後から覆さないための決定と、その理由。「なぜそうしたか」が復元できる形で。
+
+### 落とし穴・ハマりどころ
+再発しうる失敗、原因、回避策。同じ穴に二度落ちないために。
+
+### 効いたやり方
+うまくいった手順・判断基準で、他の場面にも転用できるもの。
+
+### 数字・固有値
+実測値、閾値、ID、パス、コマンドなど、覚えておく必要のある具体値。
+
+### 未解決・宿題
+決着していない論点。放置すると後で困るもの。
+
+冒頭の挨拶や締めの文は不要。見出しから始めてください。"""
+
+
+def call_claude(corpus: str, label: str) -> str:
+    import anthropic
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    r = client.messages.create(
+        model=MODEL,
+        max_tokens=8000,
+        messages=[{"role": "user", "content": PROMPT.format(label=label, corpus=corpus)}],
+    )
+    # Sonnet 5 は thinking ブロックを混ぜて返すので text ブロックだけ拾う
+    parts = [b.text for b in r.content if getattr(b, "type", None) == "text"]
+    return "\n".join(parts).strip()
+
+
+def repair_links(body: str, notes):
+    """
+    LLMは長い日本語ノート名を稀に書き崩す（文字化け・脱字）。
+    そのまま置くとリンク切れになるので、出典候補と突き合わせて直す。
+    直せないものはリンク記法を外して素のテキストに落とす。
+    """
+    import difflib
+
+    valid = {p.stem for p, _ in notes}
+    all_stems = {p.stem for p in VAULT.rglob("*.md") if ".obsidian" not in p.parts}
+    candidates = list(valid | all_stems)
+    fixed, dropped = 0, 0
+
+    def sub(m):
+        nonlocal fixed, dropped
+        name = m.group(1).split("|")[0].strip()
+        if name in valid or name in all_stems:
+            return m.group(0)
+        close = difflib.get_close_matches(name, candidates, n=1, cutoff=0.75)
+        if close:
+            fixed += 1
+            log.info(f"    リンク修復: {name[:40]} → {close[0][:40]}")
+            return f"[[{close[0]}]]"
+        dropped += 1
+        log.warning(f"    リンク破棄（該当ノートなし）: {name[:60]}")
+        return name
+
+    out = re.sub(r"\[\[([^\]]+)\]\]", sub, body)
+    if fixed or dropped:
+        log.info(f"  リンク検証: 修復{fixed}件 / 破棄{dropped}件")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--week", action="store_true", help="直近7日")
+    ap.add_argument("--days", type=int)
+    ap.add_argument("--topic")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    if not (a.week or a.days or a.topic):
+        print(__doc__)
+        return
+    if not ANTHROPIC_API_KEY:
+        log.error("ANTHROPIC_API_KEY が見つかりません（x-briefing/.env を確認）")
+        sys.exit(1)
+
+    start = datetime.now(JST)
+    log.info("")
+    log.info(f"=== 昇華 開始 {start.strftime('%Y-%m-%d %H:%M:%S')} JST ===")
+
+    if a.topic:
+        notes = collect_by_topic(a.topic)
+        label = f"テーマ「{a.topic}」に関係するノートを集めたものです。"
+        title = f"知見_{a.topic}_{start.strftime('%Y%m%d')}"
+    else:
+        days = 7 if a.week else a.days
+        notes = collect_by_period(days)
+        label = f"直近{days}日間の記録です。"
+        span = f"{(start - timedelta(days=days)).strftime('%m/%d')}-{start.strftime('%m/%d')}"
+        title = f"知見_棚卸し_{start.strftime('%Y%m%d')}_{span.replace('/', '')}"
+
+    if not notes:
+        log.info("対象ノートなし。終了。")
+        return
+
+    corpus, skipped = build_corpus(notes)
+    if not corpus:
+        log.info("内容のあるノートがありません。終了。")
+        return
+    log.info(f"対象 {len(notes)} 件（投入 {len(notes) - skipped} / 除外 {skipped}） / {len(corpus):,} 文字")
+
+    body = repair_links(call_claude(corpus, label), notes)
+
+    sources = "\n".join(
+        f"- [[{p.stem}]] — {d.strftime('%Y-%m-%d')}（{rel(p).split('/')[0]}/）"
+        for p, d in sorted(notes, key=lambda x: -x[1].timestamp())
+    )
+    doc = (
+        f"---\ntitle: {title}\ntype: knowledge\n"
+        f"created: {start.strftime('%Y-%m-%d')}\ntags: [knowledge, 昇華, 自動生成]\n---\n\n"
+        f"# {title}\n\n"
+        f"> `distill.py` が logs/dev/memo から自動抽出した知見です。{label}\n"
+        f"> 対象 {len(notes)} ノート。事実の裏取りは出典ノートで行ってください。\n\n"
+        f"{body}\n\n---\n\n## 出典ノート\n\n{sources}\n"
+    )
+
+    if a.dry_run:
+        print("\n" + "=" * 60)
+        print(doc)
+        log.info("--dry-run のため書き込みなし")
+        return
+
+    KNOWLEDGE.mkdir(exist_ok=True)
+    out = KNOWLEDGE / f"{title}.md"
+    out.write_text(doc, encoding="utf-8")
+    dur = (datetime.now(JST) - start).total_seconds()
+    log.info(f"  ✅ 生成: knowledge/{out.name}")
+    log.info(f"=== 完了: {len(notes)}ノート → 1件 / {dur:.1f}秒 ===")
+
+
+if __name__ == "__main__":
+    main()
