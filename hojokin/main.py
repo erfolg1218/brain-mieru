@@ -14,6 +14,7 @@ import os
 import re
 import csv
 import json
+import time
 import requests
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +31,9 @@ sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="repla
 # ── 設定 ─────────────────────────────────────────────
 env_path = Path(__file__).parent.parent / "x-briefing" / ".env"
 load_dotenv(env_path)
+# x-briefing/.env には Notion系キーしか無いため、
+# ANTHROPIC_API_KEY / LINE系キーは agent-zemi/.env から補完する（x-briefing/main.py と同じ方式）
+load_dotenv(Path(r"C:\Users\taisei10\Desktop\AI-Shokunin\agent-zemi\.env"), override=False)
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 LINE_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN")
@@ -43,7 +47,7 @@ OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 OBSIDIAN_DIR = Path(r"C:\Users\taisei10\Documents\Obsidian Vault\hojokin")
-OBSIDIAN_DIR.mkdir(exist_ok=True)
+OBSIDIAN_DIR.mkdir(parents=True, exist_ok=True)
 
 JST = timezone(timedelta(hours=9))
 
@@ -265,21 +269,70 @@ def scrape_all_sites(sites: list[dict]) -> list[dict]:
 
 
 # ── 2. Claude API で要約・重要度判定 ──────────────────
-def analyze_with_claude(items: list[dict]) -> list[dict]:
-    """Claude API で各項目を要約し重要度を判定"""
-    if not items:
-        return []
+ANALYZE_CHUNK_SIZE = 25      # 1回の API 呼び出しで送る件数
+ANALYZE_MAX_RETRIES = 2      # 1分割分あたりのやり直し回数（初回とは別）
+ANALYZE_RETRY_WAIT_SEC = 5   # やり直し前の待ち時間（回数に比例して延ばす）
 
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+CATEGORY_TAGS = [
+    "電気工事", "プラント", "建設業", "設備投資", "省エネ", "再エネ", "DX推進",
+    "IT導入", "人材育成", "研究開発", "販路開拓", "創業支援", "その他",
+]
+IMPORTANCE_LEVELS = ["高", "中", "低"]
 
-    items_text = ""
-    for i, item in enumerate(items, 1):
-        items_text += (
-            f"[{i}] [{item.get('category','?')}/{item['source']}] {item['title']}\n"
-            f"URL: {item['url']}\n\n"
-        )
+SAVE_RESULTS_TOOL = {
+    "name": "save_results",
+    "description": "補助金情報の分析結果を保存する。分析した全項目を results 配列にまとめて1回で渡すこと。",
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {"type": "integer", "description": "情報一覧の [ ] 内の番号をそのまま"},
+                        "source": {"type": "string", "description": "サイト名"},
+                        "title": {"type": "string", "description": "情報タイトル"},
+                        "url": {"type": "string", "description": "URL"},
+                        "summary": {"type": "string", "description": "日本語で1〜2文の要約（対象者・金額・締切があれば含める）"},
+                        "importance": {"type": "string", "enum": IMPORTANCE_LEVELS},
+                        "deadline": {
+                            "type": ["string", "null"],
+                            "description": "申請期限（YYYY-MM-DD形式、不明なら null）",
+                        },
+                        "amount": {"type": "string", "description": "補助金額（例: '最大450万円'、不明なら空文字）"},
+                        "categories": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": CATEGORY_TAGS},
+                            "description": "事業内容タグ（該当するものを選択）",
+                        },
+                        "relevance": {"type": "string", "description": "電気工事・プラント・建設業にどう役立つかを1行で（無関係なら空文字）"},
+                    },
+                    "required": [
+                        "index", "source", "title", "url", "summary", "importance",
+                        "deadline", "amount", "categories", "relevance",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["results"],
+        "additionalProperties": False,
+    },
+}
 
-    prompt = f"""あなたは電気設備工事業・プラント工事・建設業の会社を支援する参謀AIです。
+
+class ChunkAnalysisError(Exception):
+    """1分割分の分析失敗。raw に Claude の返事（または API エラー内容）を持つ"""
+
+    def __init__(self, message: str, raw: str = ""):
+        super().__init__(message)
+        self.raw = raw
+
+
+def _build_analyze_prompt(items_text: str) -> str:
+    return f"""あなたは電気設備工事業・プラント工事・建設業の会社を支援する参謀AIです。
 以下は日本の政府系サイトから取得した補助金・助成金関連の新着情報です。
 オーナーは電気設備工事士（プラント・公共事業）なので、その業種に役立つ補助金を優先的に抽出・評価してください。
 
@@ -296,21 +349,11 @@ def analyze_with_claude(items: list[dict]) -> list[dict]:
 - 農業・漁業のみを対象とした補助金
 - 過去の採択結果・イベント終了報告・事務的なお知らせ
 
-出力形式（JSON配列のみ、他の文章は一切不要）:
-[
-  {{
-    "index": 1,
-    "source": "サイト名",
-    "title": "情報タイトル",
-    "url": "URL",
-    "summary": "日本語で1〜2文の要約（対象者・金額・締切があれば含める）",
-    "importance": "高 or 中 or 低",
-    "deadline": "申請期限（YYYY-MM-DD形式、不明ならnull）",
-    "amount": "補助金額（例: '最大450万円', '上限50万円'、不明なら空文字）",
-    "categories": ["事業内容タグ。該当するものを選択: 電気工事, プラント, 建設業, 設備投資, 省エネ, 再エネ, DX推進, IT導入, 人材育成, 研究開発, 販路開拓, 創業支援, その他"],
-    "relevance": "電気工事・プラント・建設業にどう役立つかを1行で（無関係なら空文字）"
-  }}
-]
+出力方法:
+- 結果は save_results ツールで返してください（文章での回答は不要）
+- index には情報一覧の [ ] 内の番号をそのまま入れてください（振り直さない）
+- deadline は YYYY-MM-DD 形式、不明なら null
+- amount・relevance は不明・無関係なら空文字
 
 重要度の基準:
 - 高: 電気工事・プラント・建設業に直結する補助金、または大型の新規公募開始
@@ -320,20 +363,129 @@ def analyze_with_claude(items: list[dict]) -> list[dict]:
 情報一覧:
 {items_text}"""
 
-    response = client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=4096,
-        messages=[{"role": "user", "content": prompt}],
+
+def _validate_results(results, valid_indices: set[int]) -> None:
+    """save_results の input['results'] の形を確認。おかしければ ValueError"""
+    required = SAVE_RESULTS_TOOL["input_schema"]["properties"]["results"]["items"]["required"]
+    if not isinstance(results, list):
+        raise ValueError("results が配列ではありません")
+    for r in results:
+        if not isinstance(r, dict):
+            raise ValueError("results の要素がオブジェクトではありません")
+        missing = [k for k in required if k not in r]
+        if missing:
+            raise ValueError(f"必須項目が欠けています: {missing}")
+        if not isinstance(r["index"], int) or r["index"] not in valid_indices:
+            raise ValueError(f"index が送った範囲外です: {r['index']!r}")
+        if r["importance"] not in IMPORTANCE_LEVELS:
+            raise ValueError(f"importance が不正です: {r['importance']!r}")
+        if r["deadline"] is not None and not isinstance(r["deadline"], str):
+            raise ValueError(f"deadline が文字列でも null でもありません: {r['deadline']!r}")
+        if not isinstance(r["categories"], list):
+            raise ValueError("categories が配列ではありません")
+
+
+def _analyze_chunk(client: anthropic.Anthropic, items: list[dict], start: int, end: int) -> list[dict]:
+    """items[start:end] を1回の API 呼び出しで分析。失敗時は ChunkAnalysisError"""
+    items_text = ""
+    for i in range(start, end):
+        item = items[i]
+        items_text += (
+            f"[{i + 1}] [{item.get('category','?')}/{item['source']}] {item['title']}\n"
+            f"URL: {item['url']}\n\n"
+        )
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-5",
+            max_tokens=16000,
+            tools=[SAVE_RESULTS_TOOL],
+            tool_choice={"type": "tool", "name": "save_results"},
+            messages=[{"role": "user", "content": _build_analyze_prompt(items_text)}],
+        )
+    except anthropic.APIError as e:
+        raise ChunkAnalysisError(f"API エラー: {type(e).__name__}: {e}", raw=repr(e)) from e
+
+    raw = response.model_dump_json(indent=2)
+
+    if response.stop_reason == "max_tokens":
+        raise ChunkAnalysisError("応答が max_tokens で途中で切れました", raw=raw)
+
+    tool_block = next(
+        (b for b in response.content
+         if getattr(b, "type", "") == "tool_use" and getattr(b, "name", "") == "save_results"),
+        None,
     )
+    if tool_block is None:
+        raise ChunkAnalysisError(
+            f"save_results ツールが呼ばれませんでした (stop_reason={response.stop_reason})", raw=raw
+        )
 
-    raw = response.content[0].text.strip()
+    tool_input = tool_block.input if isinstance(tool_block.input, dict) else {}
+    results = tool_input.get("results")
+    try:
+        _validate_results(results, set(range(start + 1, end + 1)))
+    except ValueError as e:
+        raise ChunkAnalysisError(f"結果の形が不正です: {e}", raw=raw) from e
 
-    json_match = re.search(r"\[.*\]", raw, re.DOTALL)
-    if not json_match:
-        print("⚠ Claude の応答からJSONを抽出できませんでした")
+    return results
+
+
+def analyze_with_claude(items: list[dict]) -> list[dict]:
+    """Claude API で各項目を要約し重要度を判定（25件ずつ分割・失敗分はやり直し）
+
+    全分割分が失敗した場合のみ RuntimeError を送出する（→ exit 1）。
+    """
+    if not items:
         return []
 
-    results = json.loads(json_match.group())
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+    chunks = [
+        (s, min(s + ANALYZE_CHUNK_SIZE, len(items)))
+        for s in range(0, len(items), ANALYZE_CHUNK_SIZE)
+    ]
+
+    results: list[dict] = []
+    failed: list[tuple[int, int, str, str]] = []  # (start, end, 理由, raw)
+
+    for n, (start, end) in enumerate(chunks, 1):
+        label = f"分割 {n}/{len(chunks)}（{start + 1}〜{end}件目）"
+        last_err: ChunkAnalysisError | None = None
+        for attempt in range(ANALYZE_MAX_RETRIES + 1):
+            if attempt:
+                wait = ANALYZE_RETRY_WAIT_SEC * attempt
+                print(f"   ↻ {label} {wait}秒後にやり直し（{attempt}/{ANALYZE_MAX_RETRIES}）")
+                time.sleep(wait)
+            try:
+                chunk_results = _analyze_chunk(client, items, start, end)
+            except ChunkAnalysisError as e:
+                last_err = e
+                print(f"   ⚠ {label} 失敗: {e}")
+                continue
+            print(f"   ✓ {label} → {len(chunk_results)} 件")
+            results.extend(chunk_results)
+            last_err = None
+            break
+        if last_err is not None:
+            failed.append((start, end, str(last_err), last_err.raw))
+
+    if failed:
+        failed_count = sum(end - start for start, end, _, _ in failed)
+        stamp = datetime.now(JST).strftime("%Y%m%d_%H%M")
+        raw_path = OUTPUT_DIR / f"failed_raw_{stamp}.txt"
+        with raw_path.open("w", encoding="utf-8") as f:
+            for start, end, reason, raw in failed:
+                f.write(f"===== {start + 1}〜{end}件目 / {reason} =====\n")
+                f.write(raw or "(応答なし)")
+                f.write("\n\n")
+        print(f"⚠ 分析失敗 {failed_count}件（{len(failed)}/{len(chunks)} 分割）→ {raw_path}")
+
+    if len(failed) == len(chunks):
+        raise RuntimeError(f"Claude 分析が全分割分（{len(chunks)}）で失敗しました")
+
+    analyzed = sum(end - start for start, end in chunks) - sum(end - start for start, end, _, _ in failed)
+    print(f"📊 分析完了: {analyzed}件を分析し {len(results)}件を出力\n")
 
     # Claude の出力にカテゴリ列を引き継ぐ（元 items から index で紐付け）
     for r in results:
@@ -347,20 +499,67 @@ def analyze_with_claude(items: list[dict]) -> list[dict]:
 
 
 # ── 3. LINE 通知 ──────────────────────────────────────
+LINE_TEXT_LIMIT = 4900       # LINE の上限は1通5000文字。絵文字等の数え方の差に備えて余裕を取る
+LINE_MAX_MESSAGES = 5        # Push Message 1回で送れる吹き出しの最大数
+LINE_TRUNCATE_NOTE = "\n…以下省略（全件は Obsidian・Notion を参照）"
+
+
+def _line_len(text: str) -> int:
+    """LINE 側の文字数カウントに合わせ、UTF-16 の単位で数える（絵文字は2）"""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _split_line_text(message: str) -> list[str]:
+    """行単位で LINE_TEXT_LIMIT 以下に分割し、最大 LINE_MAX_MESSAGES 通に収める"""
+    chunks: list[str] = []
+    current = ""
+    for line in message.split("\n"):
+        # 1行だけで上限を超える場合は強制的に切る
+        while _line_len(line) > LINE_TEXT_LIMIT:
+            cut = LINE_TEXT_LIMIT
+            while _line_len(line[:cut]) > LINE_TEXT_LIMIT:
+                cut -= 1
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:cut])
+            line = line[cut:]
+        candidate = f"{current}\n{line}" if current else line
+        if current and _line_len(candidate) > LINE_TEXT_LIMIT:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current or not chunks:
+        chunks.append(current)
+
+    if len(chunks) > LINE_MAX_MESSAGES:
+        omitted = len(chunks) - LINE_MAX_MESSAGES
+        chunks = chunks[:LINE_MAX_MESSAGES]
+        last = chunks[-1]
+        while last and _line_len(last + LINE_TRUNCATE_NOTE) > LINE_TEXT_LIMIT:
+            last = last.rsplit("\n", 1)[0] if "\n" in last else last[:-1]
+        chunks[-1] = last + LINE_TRUNCATE_NOTE
+        print(f"⚠ LINE通知が長すぎるため末尾を省略しました（{omitted}通分）")
+
+    return chunks
+
+
 def send_line_push(message: str):
-    """LINE Messaging API の Push Message で送信"""
+    """LINE Messaging API の Push Message で送信（長文は最大5通に分割して1回で送る）"""
     url = "https://api.line.me/v2/bot/message/push"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {LINE_TOKEN}",
     }
+    chunks = _split_line_text(message)
     body = {
         "to": LINE_USER_ID,
-        "messages": [{"type": "text", "text": message}],
+        "messages": [{"type": "text", "text": c} for c in chunks],
     }
     resp = requests.post(url, headers=headers, json=body, timeout=10)
     if resp.status_code == 200:
-        print("✅ LINE通知を送信しました")
+        print(f"✅ LINE通知を送信しました（{len(chunks)}通）")
     else:
         print(f"⚠ LINE通知失敗: {resp.status_code} {resp.text}")
 
