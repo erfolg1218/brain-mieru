@@ -5,6 +5,9 @@
 .env.*
 !.env.example
 
+# バックアップファイル全般（秘密情報を含むことがある）
+*.bak*
+
 # 取得データ（個人情報含む可能性あり）
 x-briefing/output/
 hojokin/output/
