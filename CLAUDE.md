@@ -67,12 +67,17 @@ NOTION_HOJOKIN_DB_ID=33dfd32c-1a69-8044-bc0f-ccddd88006f9      # 補助金マス
 
 ## タスクスケジューラ 登録済みタスク
 
-| タスク名 | 実行時刻 | スクリプト |
-|---------|---------|-----------|
-| brain-mieru-morning | 毎日 08:00 | x-briefing\run.bat |
-| brain-mieru-evening | 毎日 20:00 | x-briefing\run.bat |
-| brain-mieru-hojokin | 毎日 09:00 | hojokin\run.bat |
-| brain-mieru-obsidian | 毎日 23:00 | obsidian-linker\run.bat |
+| タスク名 | 実行時刻 | スクリプト | 処理 |
+|---------|---------|-----------|------|
+| brain-mieru-morning | 毎日 08:00 | x-briefing\run.bat | Xブリーフィング（朝） |
+| brain-mieru-hojokin | 毎日 09:00 | hojokin\run.bat | 補助金スクレイピング |
+| brain-mieru-watchdog | 毎日 09:30 | obsidian-linker\run-watchdog.bat | 見張り（`watchdog.py`）。異常時のみLINE通知 |
+| brain-mieru-evening | 毎日 20:00 | x-briefing\run.bat | Xブリーフィング（夜） |
+| brain-mieru-obsidian | 毎日 23:00 | obsidian-linker\run.bat | `session_to_obsidian.py --drain` → `main.py`（セッションログ保存・関連ノート付与） |
+| brain-mieru-moc | 毎日 23:15 | obsidian-linker\run-moc.bat | `moc_update.py --days 60`（各MOCの「最近の動き」更新） |
+| brain-mieru-distill | 毎週日曜 23:30 | obsidian-linker\run-distill.bat | `distill.py --week`（logs を `knowledge/` へ昇華） |
+
+※ 2026-12-14 に `Get-ScheduledTask` で実際の登録内容（トリガー・実行ファイル）を確認済み。
 
 **タスク削除コマンド（必要時）：**
 ```powershell
@@ -80,6 +85,9 @@ Unregister-ScheduledTask -TaskName "brain-mieru-morning" -Confirm:$false
 Unregister-ScheduledTask -TaskName "brain-mieru-evening" -Confirm:$false
 Unregister-ScheduledTask -TaskName "brain-mieru-hojokin" -Confirm:$false
 Unregister-ScheduledTask -TaskName "brain-mieru-obsidian" -Confirm:$false
+Unregister-ScheduledTask -TaskName "brain-mieru-moc" -Confirm:$false
+Unregister-ScheduledTask -TaskName "brain-mieru-distill" -Confirm:$false
+Unregister-ScheduledTask -TaskName "brain-mieru-watchdog" -Confirm:$false
 ```
 
 ---
@@ -201,3 +209,4 @@ Obsidian Vault\
 
 *作成日：2026年04月09日*
 *更新時は末尾に更新日・内容を追記すること*
+*2026年12月14日更新：タスクスケジューラ表に brain-mieru-moc（毎日23:15）・brain-mieru-distill（毎週日曜23:30）・brain-mieru-watchdog（毎日09:30）を追加し、各タスクの処理内容を記載。Get-ScheduledTask で登録内容を確認のうえ反映。削除コマンドにも3件を追加。*
