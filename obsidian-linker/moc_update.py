@@ -16,6 +16,7 @@ import io
 import os
 import re
 import json
+import hashlib
 import argparse
 import logging
 from pathlib import Path
@@ -206,6 +207,18 @@ def match_project(answer: str, names) -> str:
 
 
 CACHE_FILE = SCRIPT_DIR / "moc_classify_cache.json"
+# LLM に見せる範囲（ノート名＋冒頭）。キャッシュの指紋もこの範囲で取る。
+# 全文で取ると、obsidian-linker が毎晩末尾に関連リンクを足すたびに再判定になってしまう。
+LLM_HEAD_CHARS = 1200
+
+
+# obsidian-linker が末尾に足す「## 関連ノート」欄。短いノートでは冒頭の範囲に入るので指紋から除く。
+RELATED_SECTION_RE = re.compile(r"\n*## 関連ノート\n.*?(?=\n## |\Z)", re.DOTALL)
+
+
+def note_fingerprint(path: Path, text: str) -> str:
+    body = RELATED_SECTION_RE.sub("", text)
+    return hashlib.sha256(f"{path.stem}\n{body[:LLM_HEAD_CHARS]}".encode("utf-8")).hexdigest()
 
 
 def load_cache() -> dict:
@@ -231,20 +244,25 @@ def classify_with_llm(unclassified):
     cache = load_cache()
     out = {}
     todo = []
+    stale = 0
     for path, text in unclassified:
         key = rel(path)
-        if key in cache:
-            out[key] = cache[key]
+        hit = cache.get(key)
+        # 古い形式（値が文字列だけ）や、内容が変わったノートは判定し直す
+        if isinstance(hit, dict) and hit.get("hash") == note_fingerprint(path, text) and hit.get("moc") in names:
+            out[key] = hit["moc"]
         else:
+            if hit is not None:
+                stale += 1
             todo.append((path, text))
     if out:
-        log.info(f"  キャッシュ流用: {len(out)}件 / 新規判定: {len(todo)}件")
+        log.info(f"  キャッシュ流用: {len(out)}件 / 新規判定: {len(todo)}件（うち内容変更・旧形式 {stale}件）")
     for path, text in todo:
         prompt = (
             f"次のノートを、以下のプロジェクトのどれか1つに分類してください。\n\n"
             f"プロジェクト一覧:\n" + "\n".join(f"- {n}" for n in names) +
             f"\n\nノート名: {path.stem}\n"
-            f"冒頭:\n{text[:1200]}\n\n"
+            f"冒頭:\n{text[:LLM_HEAD_CHARS]}\n\n"
             f"プロジェクト名だけを1行で返してください。判断できなければ「{FALLBACK}」。"
         )
         try:
@@ -261,13 +279,15 @@ def classify_with_llm(unclassified):
             log.warning(f"  LLM分類失敗 {rel(path)}: {type(e).__name__}: {str(e)[:120]}")
             out[rel(path)] = FALLBACK
             continue
-        cache[rel(path)] = out[rel(path)]
+        cache[rel(path)] = {"moc": out[rel(path)], "hash": note_fingerprint(path, text)}
     save_cache(cache)
     return out
 
 
-def render_section(notes) -> str:
-    """ノート一覧を月ごとに束ねた markdown を返す。"""
+def render_section(notes, days: int = 60) -> str:
+    """ノート一覧を月ごとに束ねた markdown を返す。0件なら「更新なし」と書く。"""
+    if not notes:
+        return f"\n直近{days}日の更新なし"
     by_month = defaultdict(list)
     for p, d in notes:
         by_month[d.strftime("%Y-%m")].append((p, d))
@@ -345,9 +365,15 @@ def main():
         return
 
     updated = 0
-    for moc, notes in buckets.items():
+    # 0件になったプロジェクトも自動欄を書き直す（古いノートが「最近の動き」に残り続けないように）。
+    # ただし MOC ファイルが無いプロジェクトに空のファイルを新しく作ることはしない。
+    all_mocs = [p["moc"] for p in PROJECTS] + [m for m in buckets if m not in {p["moc"] for p in PROJECTS}]
+    for moc in all_mocs:
+        notes = buckets.get(moc, [])
         path = MOC_DIR / f"{moc}.md"
-        if upsert_auto_section(path, render_section(notes)):
+        if not notes and not path.exists():
+            continue
+        if upsert_auto_section(path, render_section(notes, a.days)):
             updated += 1
             log.info(f"  ✅ 更新: MOC/{moc}.md ({len(notes)}件)")
 
