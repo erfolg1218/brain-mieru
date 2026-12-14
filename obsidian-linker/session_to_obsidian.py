@@ -23,6 +23,7 @@ import io
 import os
 import re
 import json
+import time
 import argparse
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -239,6 +240,11 @@ def resolve_input(args):
 
 
 QUEUE_FILE = SCRIPT_DIR / "session_queue.jsonl"
+# drain が「今回分」として確保したキュー。処理中にフックが書き足す行は QUEUE_FILE に入る。
+PROCESSING_FILE = SCRIPT_DIR / "session_queue.processing.jsonl"
+# 何度やっても失敗するエントリの置き場（手で原因を見る用）
+FAILED_FILE = SCRIPT_DIR / "session_failed_queue.jsonl"
+MAX_ATTEMPTS = 3
 
 
 def enqueue():
@@ -259,34 +265,114 @@ def enqueue():
         f.write(json.dumps(d, ensure_ascii=False) + "\n")
 
 
-def drain():
-    """キューに溜まったセッションをまとめて要約・保存する。"""
-    if not QUEUE_FILE.exists():
-        log("キューは空です。")
+def _append_lines(path: Path, entries: list):
+    if not entries:
         return
-    entries, seen_ids = [], set()
-    for line in QUEUE_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+    with open(path, "a", encoding="utf-8") as f:
+        for d in entries:
+            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+
+
+def _claim_batch() -> bool:
+    """QUEUE_FILE を PROCESSING_FILE へ rename して今回分を確保する。確保できたら True。
+
+    Windows ではフックが書き込み中のファイルは rename できないので、少し待って数回試す。
+    """
+    for i in range(5):
+        if not QUEUE_FILE.exists():
+            return False
+        try:
+            os.replace(QUEUE_FILE, PROCESSING_FILE)
+            return True
+        except PermissionError:
+            time.sleep(1 + i)
+    log("  ⚠ キューを確保できませんでした（書き込み中のまま）。次回に回します。")
+    return False
+
+
+def _read_entries(path: Path) -> list:
+    """キューファイルを読む。同じセッションの重複エントリは最後の1件だけ残す。"""
+    entries, order, broken = {}, [], 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
         try:
             d = json.loads(line)
         except Exception:
+            broken += 1
             continue
-        sid = d.get("session_id") or d.get("sessionId") or ""
-        if sid and sid in seen_ids:     # 同じセッションの重複エントリは最後の1件でよい
-            entries = [e for e in entries if (e.get("session_id") or "") != sid]
-        entries.append(d)
-        if sid:
-            seen_ids.add(sid)
+        if not isinstance(d, dict):
+            broken += 1
+            continue
+        key = d.get("session_id") or d.get("sessionId") or d.get("transcript_path") or line
+        if key in entries:
+            order.remove(key)
+        entries[key] = d
+        order.append(key)
+    if broken:
+        log(f"  ⚠ 読めない行を {broken} 行捨てました（{path.name}）")
+    return [entries[k] for k in order]
 
-    log(f"キュー処理開始: {len(entries)} セッション")
-    done = 0
+
+def _drain_file(path: Path) -> list:
+    """path の中身を処理し、[保存, スキップ, やり直し待ち, 断念] の件数を返す。
+
+    成功（保存・スキップ）した行だけを済みにする。失敗した行は試行回数を増やして
+    QUEUE_FILE に戻し、MAX_ATTEMPTS 回失敗したものは FAILED_FILE に移す。
+    path を消すのは、戻すべき行を書き出したあと（途中で落ちても行は失われない）。
+    """
+    entries = _read_entries(path)
+    saved = skipped = 0
+    retry, give_up = [], []
     for d in entries:
         try:
-            if process(d):
-                done += 1
+            status = process(d)
+            err = "要約が空・形が不正" if status == "failed" else ""
         except Exception as e:
-            log(f"  ⚠ {type(e).__name__}: {e}")
-    QUEUE_FILE.unlink(missing_ok=True)
-    log(f"キュー処理完了: {done} 件保存")
+            status, err = "failed", f"{type(e).__name__}: {e}"
+            log(f"  ⚠ {err}")
+        if status == "saved":
+            saved += 1
+        elif status == "skipped":
+            skipped += 1
+        else:
+            d["_attempts"] = int(d.get("_attempts", 0)) + 1
+            d["_last_error"] = err[:300]
+            d["_last_failed_at"] = datetime.now(JST).isoformat()
+            sid = (d.get("session_id") or d.get("sessionId") or "?")[:8]
+            if d["_attempts"] >= MAX_ATTEMPTS:
+                give_up.append(d)
+                log(f"  ❌ {sid}: {MAX_ATTEMPTS}回失敗したので {FAILED_FILE.name} に移します（{err[:120]}）")
+            else:
+                retry.append(d)
+                log(f"  ↻ {sid}: 次回やり直します（{d['_attempts']}/{MAX_ATTEMPTS}回目の失敗）")
+    _append_lines(QUEUE_FILE, retry)
+    _append_lines(FAILED_FILE, give_up)
+    path.unlink(missing_ok=True)
+    return [saved, skipped, len(retry), len(give_up)]
+
+
+def drain():
+    """キューに溜まったセッションをまとめて要約・保存する。"""
+    totals = [0, 0, 0, 0]
+    worked = False
+
+    # 前回が途中で落ちて残った「今回分」を先に片付ける
+    if PROCESSING_FILE.exists():
+        log("前回の処理途中のキューが残っていたので先に処理します。")
+        totals = [a + b for a, b in zip(totals, _drain_file(PROCESSING_FILE))]
+        worked = True
+
+    if _claim_batch():
+        log(f"キュー処理開始: {PROCESSING_FILE.name}")
+        totals = [a + b for a, b in zip(totals, _drain_file(PROCESSING_FILE))]
+        worked = True
+
+    if not worked:
+        log("キューは空です。")
+        return
+    saved, skipped, retry, give_up = totals
+    log(f"キュー処理完了: {saved} 件保存 / {skipped} 件スキップ / {retry} 件やり直し待ち / {give_up} 件断念")
 
 
 def main():
@@ -308,7 +394,7 @@ def main():
     process_path(path, sid, force=args.force)
 
 
-def process(d: dict) -> bool:
+def process(d: dict) -> str:
     """キューの1エントリ（フック入力JSON）を処理する。"""
     sid = d.get("session_id") or d.get("sessionId") or ""
     tp = d.get("transcript_path") or d.get("transcriptPath")
@@ -320,19 +406,20 @@ def process(d: dict) -> bool:
     return process_path(path, sid, force=False)
 
 
-def process_path(path, sid: str, force: bool = False) -> bool:
+def process_path(path, sid: str, force: bool = False) -> str:
+    """戻り値: "saved"（保存した）/ "skipped"（保存不要と判断）/ "failed"（やり直す価値あり）"""
     if path is None:
         log("対象のトランスクリプトが見つかりません。終了。")
-        return False
+        return "skipped"
 
     if not force and sid and sid in load_seen():
         log(f"保存済みのセッションです（{sid[:8]}）。終了。")
-        return False
+        return "skipped"
 
     user_turns, convo, started, cwd = read_transcript(path)
     if not force and (user_turns < MIN_USER_TURNS or len(convo) < MIN_CHARS):
         log(f"短いセッションなので保存しません（発言{user_turns}回 / {len(convo)}文字）")
-        return False
+        return "skipped"
 
     log(f"要約します: {path.name} / 発言{user_turns}回 / {len(convo):,}文字")
     s = summarize(convo)
@@ -340,12 +427,12 @@ def process_path(path, sid: str, force: bool = False) -> bool:
     body = (s.get("body") or "").strip()
     if not title or not body:
         log("  要約が空でした。終了。")
-        return False
+        return "failed"
     if title.upper() == "SKIP":
         log("  実作業が無いセッションと判定。保存しません。")
         if sid:
             mark_seen(sid, "(skip)")
-        return False
+        return "skipped"
 
     when = datetime.now(JST)
     if started:
@@ -372,7 +459,7 @@ def process_path(path, sid: str, force: bool = False) -> bool:
     if sid:
         mark_seen(sid, out.name)
     log(f"  ✅ 保存: logs/{out.name}")
-    return True
+    return "saved"
 
 
 if __name__ == "__main__":

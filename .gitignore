@@ -17,6 +17,9 @@ obsidian-linker/output/
 obsidian-linker/state.json
 obsidian-linker/session_seen.json
 obsidian-linker/moc_classify_cache.json
+obsidian-linker/session_queue.jsonl
+obsidian-linker/session_queue.processing.jsonl
+obsidian-linker/session_failed_queue.jsonl
 
 # システムファイル
 __pycache__/
