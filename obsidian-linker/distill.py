@@ -17,10 +17,11 @@ import sys
 import io
 import os
 import re
+import json
 import argparse
 import logging
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 from dotenv import load_dotenv
 
@@ -33,6 +34,8 @@ SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 LOG_FILE = OUTPUT_DIR / "distill.log"
+# --week の前回実行日（対象期間の区切り）。ログやファイルから推測せず、ここに記録する。
+STATE_FILE = SCRIPT_DIR / "distill_state.json"
 
 JST = timezone(timedelta(hours=9))
 SOURCE_DIRS = ["logs", "dev", "memo"]
@@ -77,13 +80,39 @@ def note_date(path: Path) -> datetime:
     return datetime.fromtimestamp(path.stat().st_ctime, JST)
 
 
-def collect_by_period(days: int):
-    cutoff = datetime.now(JST) - timedelta(days=days)
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            log.warning(f"{STATE_FILE.name} を読めませんでした。初回扱いにします。")
+    return {}
+
+
+def save_state(state: dict):
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def week_range(today: date, last_run: date | None, days: int = 7) -> tuple[date, date]:
+    """--week の対象期間（両端を含む日付）。
+
+    前回実行日の翌日 0:00 〜 今日 23:59:59。初回は今日を含む days 日間。
+    連続する実行で、すき間も重なりも出ない。
+    """
+    start = last_run + timedelta(days=1) if last_run else today - timedelta(days=days - 1)
+    return start, today
+
+
+def collect_by_period(start: date, end: date):
+    """note_date の日付が start〜end（両端を含む）のノート。
+
+    ファイル名の日付は 0:00 扱いなので、時刻ではなく日付で比べる。
+    """
     out = []
     for d in SOURCE_DIRS:
         for p in (VAULT / d).rglob("*.md"):
             nd = note_date(p)
-            if nd >= cutoff:
+            if start <= nd.date() <= end:
                 out.append((p, nd))
     return sorted(out, key=lambda x: x[1])
 
@@ -217,24 +246,49 @@ def main():
     log.info("")
     log.info(f"=== 昇華 開始 {start.strftime('%Y-%m-%d %H:%M:%S')} JST ===")
 
+    state = load_state()
+    advance_state = False   # --week で、この期間を「済み」にしてよいか
+    today = start.date()
     if a.topic:
         notes = collect_by_topic(a.topic)
         label = f"テーマ「{a.topic}」に関係するノートを集めたものです。"
         title = f"知見_{a.topic}_{start.strftime('%Y%m%d')}"
     else:
-        days = 7 if a.week else a.days
-        notes = collect_by_period(days)
-        label = f"直近{days}日間の記録です。"
-        span = f"{(start - timedelta(days=days)).strftime('%m/%d')}-{start.strftime('%m/%d')}"
-        title = f"知見_棚卸し_{start.strftime('%Y%m%d')}_{span.replace('/', '')}"
+        if a.week:
+            last = state.get("last_week_run")
+            try:
+                last_run = date.fromisoformat(last) if last else None
+            except ValueError:
+                log.warning(f"last_week_run の値が不正です（{last!r}）。初回扱いにします。")
+                last_run = None
+            if last_run and last_run >= today:
+                log.info(f"今日（{today}）は実行済みです。終了。")
+                return
+            p_start, p_end = week_range(today, last_run)
+            advance_state = not a.dry_run
+        else:
+            p_start, p_end = today - timedelta(days=a.days - 1), today
+        notes = collect_by_period(p_start, p_end)
+        n_days = (p_end - p_start).days + 1
+        label = f"{p_start.strftime('%Y-%m-%d')}〜{p_end.strftime('%Y-%m-%d')}（{n_days}日間）の記録です。"
+        span = f"{p_start.strftime('%m%d')}-{p_end.strftime('%m%d')}"
+        title = f"知見_棚卸し_{start.strftime('%Y%m%d')}_{span}"
+        log.info(f"対象期間: {p_start} 0:00 〜 {p_end} 23:59:59")
+
+    def mark_done():
+        if advance_state:
+            state["last_week_run"] = today.isoformat()
+            save_state(state)
 
     if not notes:
         log.info("対象ノートなし。終了。")
+        mark_done()
         return
 
     corpus, skipped = build_corpus(notes)
     if not corpus:
         log.info("内容のあるノートがありません。終了。")
+        mark_done()
         return
     log.info(f"対象 {len(notes)} 件（投入 {len(notes) - skipped} / 除外 {skipped}） / {len(corpus):,} 文字")
 
@@ -262,6 +316,7 @@ def main():
     KNOWLEDGE.mkdir(exist_ok=True)
     out = KNOWLEDGE / f"{title}.md"
     out.write_text(doc, encoding="utf-8")
+    mark_done()
     dur = (datetime.now(JST) - start).total_seconds()
     log.info(f"  ✅ 生成: knowledge/{out.name}")
     log.info(f"=== 完了: {len(notes)}ノート → 1件 / {dur:.1f}秒 ===")
