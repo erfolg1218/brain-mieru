@@ -1,6 +1,9 @@
 # 秘密情報（絶対にGitHubにpushしない）
 .env
 *.env
+# .env のバックアップ・派生ファイル（.env.bak-YYYYMMDD 等）も秘密情報
+.env.*
+!.env.example
 
 # 取得データ（個人情報含む可能性あり）
 x-briefing/output/
@@ -20,3 +23,6 @@ __pycache__/
 
 # ログファイル
 *.log
+
+# Xログインセッション（秘密情報・絶対にpushしない）
+x-briefing/auth.json
