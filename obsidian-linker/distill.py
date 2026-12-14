@@ -210,6 +210,11 @@ def call_claude(corpus: str, label: str) -> str:
         max_tokens=8000,
         messages=[{"role": "user", "content": PROMPT.format(label=label, corpus=corpus)}],
     )
+    if getattr(r, "stop_reason", None) == "max_tokens":
+        # 途中で切れた知見を保存して期間を「済み」にすると、残りは二度と昇華されない。
+        # 空を返して main() の空応答の扱い（書かない・state を進めない）に乗せる
+        log.error("Claude の出力が max_tokens で途中で切れました。今回は保存しません。")
+        return ""
     # Sonnet 5 は thinking ブロックを混ぜて返すので text ブロックだけ拾う
     parts = [b.text for b in r.content if getattr(b, "type", None) == "text"]
     return "\n".join(parts).strip()
