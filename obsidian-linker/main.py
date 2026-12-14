@@ -30,6 +30,9 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 STATE_FILE = SCRIPT_DIR / "state.json"
 LOG_FILE = OUTPUT_DIR / "obsidian-update.log"
+# watchdog.py が見る実行結果の印。ログの文言ではなくこれで成否を判定させる。
+LAST_RUN_FILE = OUTPUT_DIR / "obsidian_last_run.json"        # 毎回（最後まで走れば）書く
+LAST_SUCCESS_FILE = OUTPUT_DIR / "obsidian_last_success.txt"  # エラー0件のときだけ書く
 
 EXCLUDE_DIRS = {".obsidian", ".claude", ".smtcmp_json_db"}
 JST = timezone(timedelta(hours=9))
@@ -215,6 +218,35 @@ def suggest_related_notes(
     return [c for c in candidates if isinstance(c, str) and c in vault_set and c != self_stem]
 
 
+def write_run_marker(processed: int, errors: int, note: str = ""):
+    """実行結果の印を書く。
+
+    状態: ok = エラー0件（処理0件の正常終了を含む）/ partial = 一部エラー / failed = 全部エラー等
+    """
+    now = datetime.now(JST)
+    if errors == 0 and note == "":
+        status = "ok"
+    elif processed > 0:
+        status = "partial"
+    else:
+        status = "failed"
+    info = {
+        "at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "status": status,
+        "processed": processed,
+        "errors": errors,
+        "note": note,
+    }
+    try:
+        LAST_RUN_FILE.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        if status == "ok":
+            LAST_SUCCESS_FILE.write_text(
+                f"{info['at']} 処理{processed}件 / エラー0件\n", encoding="utf-8"
+            )
+    except OSError as e:
+        log.error(f"実行結果の印を書けませんでした: {e}")
+
+
 # ── メイン ────────────────────────────────────────
 def main():
     start = datetime.now(JST)
@@ -223,6 +255,7 @@ def main():
 
     if not ANTHROPIC_API_KEY:
         log.error("ANTHROPIC_API_KEY が見つかりません（.env 設定を確認）")
+        write_run_marker(0, 0, note="ANTHROPIC_API_KEY が見つかりません")
         return
 
     all_files = get_all_md_files()
@@ -234,6 +267,7 @@ def main():
 
     if not changed:
         log.info("更新対象なし。終了。")
+        write_run_marker(0, 0)
         return
 
     vault_index = [p.stem for p in all_files]
@@ -295,6 +329,7 @@ def main():
         f"=== 完了: 処理{processed}件 / エラー{errors}件 / "
         f"リンク追加{added_total}件 / {duration:.1f}秒 ==="
     )
+    write_run_marker(processed, errors)
 
 
 if __name__ == "__main__":

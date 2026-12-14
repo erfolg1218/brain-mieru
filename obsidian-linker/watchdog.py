@@ -61,7 +61,11 @@ TASKS = [
 ]
 
 # 最後に成功してからこれ以上経っていたら異常とみなす（時間）
-STALE_HOURS = {"obsidian-update.log": 30, "moc-update.log": 30}
+# obsidian-linker（main.py）は実行結果の印ファイルで、MOC はログの「=== 完了」で判定する。
+STALE_HOURS = {"moc-update.log": 30}
+OBSIDIAN_STALE_HOURS = 30
+OBSIDIAN_LAST_RUN = OUTPUT_DIR / "obsidian_last_run.json"
+OBSIDIAN_LAST_SUCCESS = OUTPUT_DIR / "obsidian_last_success.txt"
 
 # 人間由来のノートが、この日数のあいだに MIN_HUMAN_NOTES 件未満なら「入力が枯れている」
 # と警告する。0件ではなく件数で見るのは、月に1件だけ入って「ゼロではない」状態を
@@ -162,9 +166,70 @@ def check_api() -> list:
         return [f"⚠ APIを確認できませんでした: {type(e).__name__}"]
 
 
+def _parse_stamp(s: str):
+    m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", s or "")
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
+
+
+def check_obsidian_run(now=None) -> list:
+    """obsidian-linker（main.py）の実行結果の印を見る。
+
+    - 前回の実行が全部エラー → ❌ / 一部エラー → ⚠
+    - エラー0件の成功（処理0件の正常終了を含む）が OBSIDIAN_STALE_HOURS 以上ない → ❌
+      ただし、その間に一部エラーで動いていて上の ⚠ を出しているなら二重に鳴らさない
+    """
+    now = now or datetime.now(JST)
+    issues = []
+
+    last_run, last_run_at = None, None
+    if OBSIDIAN_LAST_RUN.exists():
+        try:
+            last_run = json.loads(OBSIDIAN_LAST_RUN.read_text(encoding="utf-8"))
+            last_run_at = _parse_stamp(last_run.get("at", ""))
+        except (OSError, ValueError, AttributeError):
+            issues.append(f"⚠ {OBSIDIAN_LAST_RUN.name} を読めませんでした")
+            last_run = None
+
+    partial_recent = False
+    if last_run:
+        st = last_run.get("status")
+        when = last_run_at.strftime("%m/%d %H:%M") if last_run_at else "日時不明"
+        detail = f"処理{last_run.get('processed', '?')}件 / エラー{last_run.get('errors', '?')}件"
+        if last_run.get("note"):
+            detail += f" / {last_run['note']}"
+        if st == "failed":
+            issues.append(f"❌ obsidian-linker の前回実行が失敗（{when} / {detail}）")
+        elif st == "partial":
+            issues.append(f"⚠ obsidian-linker の前回実行で一部エラー（{when} / {detail}）")
+            partial_recent = bool(
+                last_run_at and (now - last_run_at).total_seconds() / 3600 <= OBSIDIAN_STALE_HOURS
+            )
+
+    if not OBSIDIAN_LAST_SUCCESS.exists():
+        if not partial_recent:
+            issues.append(f"⚠ {OBSIDIAN_LAST_SUCCESS.name} がありません（一度も成功していない可能性）")
+        return issues
+    try:
+        last_ok = _parse_stamp(OBSIDIAN_LAST_SUCCESS.read_text(encoding="utf-8"))
+    except OSError:
+        issues.append(f"⚠ {OBSIDIAN_LAST_SUCCESS.name} を読めませんでした")
+        return issues
+    if last_ok is None:
+        issues.append(f"⚠ {OBSIDIAN_LAST_SUCCESS.name} の日時を読み取れませんでした")
+        return issues
+    hours = (now - last_ok).total_seconds() / 3600
+    if hours > OBSIDIAN_STALE_HOURS and not partial_recent:
+        issues.append(
+            f"❌ obsidian-linker が {hours:.0f}時間 成功していません（最後の成功: {last_ok.strftime('%m/%d %H:%M')}）"
+        )
+    return issues
+
+
 def check_staleness() -> list:
     """各ログの最後の成功からの経過時間を見る。"""
-    issues = []
+    issues = check_obsidian_run()
     now = datetime.now(JST)
     for fname, limit in STALE_HOURS.items():
         p = OUTPUT_DIR / fname
@@ -212,10 +277,11 @@ def check_input_starvation() -> list:
                     when = datetime.fromtimestamp(p.stat().st_ctime, JST)
                 if when >= cutoff:
                     count += 1
-        if count == 0:
+        if count < MIN_HUMAN_NOTES:
             return [
-                f"⚠ 直近{INPUT_STARVE_DAYS}日、Vaultに作業ノートが1件も増えていません。"
-                "自動処理は動いていますが材料がありません（知見の昇華も止まります）"
+                f"⚠ 直近{INPUT_STARVE_DAYS}日の人のノートが {count}件しかありません"
+                f"（目安 {MIN_HUMAN_NOTES}件以上）。"
+                "自動処理は動いていますが材料が足りません（知見の昇華も止まります）"
             ]
         return []
     except Exception as e:
