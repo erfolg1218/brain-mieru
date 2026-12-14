@@ -333,7 +333,12 @@ def main():
             label = f"{p_start.strftime('%Y-%m-%d')}〜{p_end.strftime('%Y-%m-%d')}（{n_days}日間）の記録です。"
             title = f"知見_棚卸し_{start.strftime('%Y%m%d')}_{p_start.strftime('%m%d')}-{p_end.strftime('%m%d')}"
 
-    body = repair_links(call_claude(corpus, label), included)
+    generated = call_claude(corpus, label)
+    if not generated.strip():
+        # 空の知見ノートを書いて期間を「済み」にすると、その分は二度と昇華されない
+        log.error("Claude の応答が空でした。ノートを書かず、対象期間も進めずに終了します（次回やり直し）。")
+        sys.exit(1)
+    body = repair_links(generated, included)
 
     sources = "\n".join(
         f"- [[{p.stem}]] — {d.strftime('%Y-%m-%d')}（{rel(p).split('/')[0]}/）"
