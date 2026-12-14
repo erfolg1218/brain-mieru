@@ -425,14 +425,15 @@ def process_path(path, sid: str, force: bool = False) -> str:
     s = summarize(convo)
     title = (s.get("title") or "").strip()
     body = (s.get("body") or "").strip()
-    if not title or not body:
-        log("  要約が空でした。終了。")
-        return "failed"
+    # SKIP はプロンプトの指示どおり body が空で返るので、空チェックより先に見る
     if title.upper() == "SKIP":
         log("  実作業が無いセッションと判定。保存しません。")
         if sid:
             mark_seen(sid, "(skip)")
         return "skipped"
+    if not title or not body:
+        log("  要約が空でした。終了。")
+        return "failed"
 
     when = datetime.now(JST)
     if started:
