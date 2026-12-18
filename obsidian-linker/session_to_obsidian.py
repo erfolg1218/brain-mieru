@@ -31,7 +31,8 @@ from datetime import datetime, timezone, timedelta
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import VAULT, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
 LOGS = VAULT / "logs"
 SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
@@ -354,6 +355,11 @@ def _drain_file(path: Path) -> list:
 
 def drain():
     """キューに溜まったセッションをまとめて要約・保存する。"""
+    problem = vault_problem()
+    if problem:
+        log(f"スキップ（キューは残します）: {problem}")
+        return
+
     totals = [0, 0, 0, 0]
     worked = False
 
@@ -390,6 +396,10 @@ def main():
         drain()
         return
 
+    problem = vault_problem()
+    if problem:
+        log(f"スキップ: {problem}")
+        return
     path, sid = resolve_input(args)
     process_path(path, sid, force=args.force)
 

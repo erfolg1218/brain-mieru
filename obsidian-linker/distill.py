@@ -28,7 +28,8 @@ from dotenv import load_dotenv
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import VAULT, file_date, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
 KNOWLEDGE = VAULT / "knowledge"
 SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
@@ -59,10 +60,16 @@ DATE_IN_NAME = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[0
 
 
 def read(p: Path) -> str:
+    """読めないノートがあれば処理ごと中止する。
+
+    Gドライブは一覧に見えていても中身を取得できないことがある。空のノートとして扱うと、
+    そのノートを飛ばしたまま対象期間が「済み」になり、二度と昇華されない。
+    """
     try:
         return p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    except OSError as e:
+        log.error(f"ノートを読めないため中止（対象期間は進めません）: {rel(p)}: {type(e).__name__}: {e}")
+        sys.exit(1)
 
 
 def rel(p: Path) -> str:
@@ -77,7 +84,7 @@ def note_date(path: Path) -> datetime:
             return datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=JST)
         except ValueError:
             pass
-    return datetime.fromtimestamp(path.stat().st_ctime, JST)
+    return file_date(path)
 
 
 def load_state() -> dict:
@@ -271,6 +278,12 @@ def main():
     start = datetime.now(JST)
     log.info("")
     log.info(f"=== 昇華 開始 {start.strftime('%Y-%m-%d %H:%M:%S')} JST ===")
+
+    problem = vault_problem(complete=True)
+    if problem:
+        # 週1回しか動かないので、失敗コードで終えて watchdog に拾わせる。対象期間は進めない
+        log.error(f"スキップ: {problem}")
+        sys.exit(1)
 
     state = load_state()
     advance_state = False   # --week で、この期間を「済み」にしてよいか

@@ -46,8 +46,9 @@ SITES_CSV = Path(__file__).parent / "sites.csv"
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
-OBSIDIAN_DIR = Path(r"C:\Users\taisei10\Documents\Obsidian Vault\hojokin")
-OBSIDIAN_DIR.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import VAULT, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
+OBSIDIAN_DIR = VAULT / "hojokin"
 
 JST = timezone(timedelta(hours=9))
 
@@ -837,9 +838,18 @@ def save_files(line_text: str, md_text: str, now: datetime):
     print(f"💾 保存: {out_path}")
 
     # Obsidian Vault に保存
+    problem = vault_problem()
+    if problem:
+        print(f"⚠ Obsidian への保存をスキップ（output/ には保存済み）: {problem}")
+        return
     obs_path = OBSIDIAN_DIR / filename
-    obs_path.write_text(md_text, encoding="utf-8")
-    print(f"💾 保存: {obs_path}")
+    try:
+        OBSIDIAN_DIR.mkdir(exist_ok=True)
+        obs_path.write_text(md_text, encoding="utf-8")
+        print(f"💾 保存: {obs_path}")
+    except OSError as e:
+        # ここで落とすと後続の Notion 保存まで止まる
+        print(f"⚠ Obsidian への保存に失敗（output/ には保存済み）: {type(e).__name__}: {e}")
 
 
 # ── メイン ────────────────────────────────────────────

@@ -15,6 +15,10 @@ obsidian-linker/output/
 
 # 状態ファイル
 obsidian-linker/state.json
+obsidian-linker/visible_counts.json
+obsidian-linker/visible_counts.tmp
+obsidian-linker/vault_dates.json
+obsidian-linker/vault_dates.tmp
 obsidian-linker/session_seen.json
 obsidian-linker/moc_classify_cache.json
 obsidian-linker/session_queue.jsonl

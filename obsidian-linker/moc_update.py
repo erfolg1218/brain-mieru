@@ -28,7 +28,8 @@ from dotenv import load_dotenv
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import VAULT, file_date, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
 MOC_DIR = VAULT / "MOC"
 SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
@@ -150,7 +151,7 @@ def note_date(path: Path, text: str = "") -> datetime:
             return datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=JST)
         except ValueError:
             pass
-    return datetime.fromtimestamp(path.stat().st_ctime, JST)
+    return file_date(path)
 
 
 def iter_notes():
@@ -305,7 +306,12 @@ def upsert_auto_section(path: Path, body: str, heading: str = "## 🕒 最近の
     """AUTOマーカー間だけを置き換える。無ければ末尾に追加する。手書き部分は不変。"""
     block = f"{AUTO_START}\n\n{heading}\n{body}\n\n{AUTO_END}"
     if path.exists():
-        content = read(path)
+        # read() は失敗時に空を返す。ここで使うと手書き部分を消して上書きしてしまう
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            log.error(f"MOCを読めないため中止（書き換えません）: {path.name}: {type(e).__name__}: {e}")
+            sys.exit(1)
     else:
         content = f"---\ntitle: {path.stem}\ntype: MOC\n---\n\n# {path.stem}\n"
     pattern = re.compile(
@@ -330,6 +336,12 @@ def main():
     start = datetime.now(JST)
     log.info("")
     log.info(f"=== MOC更新 開始 {start.strftime('%Y-%m-%d %H:%M:%S')} JST (直近{a.days}日) ===")
+
+    problem = vault_problem(complete=True)
+    if problem:
+        # 「=== 完了」を出さないので、続けば watchdog が気づく
+        log.warning(f"スキップ: {problem}")
+        return
 
     cutoff = start - timedelta(days=a.days)
     recent = []

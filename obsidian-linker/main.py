@@ -23,7 +23,8 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 # ── 設定 ──────────────────────────────────────────
-VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import EXCLUDE_DIRS, VAULT, remember_dates, save_note_counts, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
 SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -34,7 +35,6 @@ LOG_FILE = OUTPUT_DIR / "obsidian-update.log"
 LAST_RUN_FILE = OUTPUT_DIR / "obsidian_last_run.json"        # 毎回（最後まで走れば）書く
 LAST_SUCCESS_FILE = OUTPUT_DIR / "obsidian_last_success.txt"  # エラー0件のときだけ書く
 
-EXCLUDE_DIRS = {".obsidian", ".claude", ".smtcmp_json_db"}
 JST = timezone(timedelta(hours=9))
 
 env_path = Path(__file__).parent.parent / "x-briefing" / ".env"
@@ -258,8 +258,27 @@ def main():
         write_run_marker(0, 0, note="ANTHROPIC_API_KEY が見つかりません")
         return
 
+    # ノートを大量に整理したあとは --accept-count で1回実行すると、今の件数が新しい基準になる
+    problem = vault_problem(complete="--accept-count" not in sys.argv[1:])
+    if problem:
+        log.warning(f"スキップ: {problem}")
+        write_run_marker(0, 0, note=problem)
+        return
+
     all_files = get_all_md_files()
     log.info(f"Vault内の .md ファイル: {len(all_files)} 件")
+
+    try:
+        # リンク追記で更新日時が変わる前に、移動前の日付を控える
+        remembered = remember_dates(all_files)
+        save_note_counts()
+    except (OSError, ValueError) as e:
+        problem = f"ノートの日付・件数を控えられないため中止: {type(e).__name__}: {e}"
+        log.error(problem)
+        write_run_marker(0, 0, note=problem)
+        return
+    if remembered:
+        log.info(f"移動前の日付を控えました: {remembered} 件")
 
     state = load_state()
     changed = find_changed_files(all_files, state)

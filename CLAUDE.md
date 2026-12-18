@@ -20,6 +20,7 @@ C:\Users\taisei10\Desktop\brain-mieru\
 ├── CLAUDE.md                  ← このファイル（ここに置く）
 ├── README.md
 ├── .gitignore
+├── vault_config.py            ← Obsidian Vault の場所（.env から読む共通設定）
 ├── x-briefing\
 │   ├── main.py                ← Xブリーフィングスクリプト（268行）
 │   ├── accounts.xlsx          ← 監視アカウントリスト（ドロップダウン付きExcel）
@@ -35,6 +36,8 @@ C:\Users\taisei10\Desktop\brain-mieru\
     ├── main.py                ← Obsidian自動リンク更新
     ├── run.bat
     ├── state.json             ← 差分検知用mtime記録
+    ├── visible_counts.json    ← 前回見えたフォルダ別ノート数。大きく減ったら同期中とみなし停止（大量整理後は main.py --accept-count を1回実行）
+    ├── vault_dates.json       ← Vault移動前の更新日時の控え（再生成できないので消さない）
     └── output\
 ```
 
@@ -51,6 +54,9 @@ ANTHROPIC_API_KEY=sk-ant-...
 # LINE Messaging API
 LINE_CHANNEL_ACCESS_TOKEN=...
 LINE_USER_ID=...
+
+# Obsidian Vault の場所
+OBSIDIAN_VAULT_PATH='G:\マイドライブ\【】【】縁（えにし）専用\Obsidian Vault'
 
 # Notion（脳の可視化ワークスペース）
 NOTION_API_KEY=ntn_679...
@@ -107,7 +113,8 @@ Unregister-ScheduledTask -TaskName "brain-mieru-watchdog" -Confirm:$false
 
 ## Obsidian Vault 構成
 
-**パス：** `C:\Users\taisei10\Documents\Obsidian Vault\`
+**パス：** `G:\マイドライブ\【】【】縁（えにし）専用\Obsidian Vault\`（2026-12-18 に Documents から移動）
+**設定：** `x-briefing\.env` の `OBSIDIAN_VAULT_PATH`。全スクリプトが `vault_config.py` 経由で読む（直書きしない）
 
 ```
 Obsidian Vault\
@@ -161,7 +168,8 @@ Obsidian Vault\
   - `New-Item` / `Move-Item` / `Copy-Item` → エラー
   - Python `os.walk()` → 0件
   - 対処：エクスプローラーのドラッグ操作のみ有効
-  - **結論：Obsidian VaultはCドライブ運用が安定**
+  - ※上記は2026年4月時点の記録。2026-12-18 に Vault を Gドライブへ移動した
+  - Vault が見えないとき（未マウント・同期中）は、各スクリプトが処理をスキップしてログに残す
 
 - **Notion API制限**
   - `parent: workspace` でのDB作成は不可（API仕様）
@@ -210,3 +218,4 @@ Obsidian Vault\
 *作成日：2026年04月09日*
 *更新時は末尾に更新日・内容を追記すること*
 *2026年12月14日更新：タスクスケジューラ表に brain-mieru-moc（毎日23:15）・brain-mieru-distill（毎週日曜23:30）・brain-mieru-watchdog（毎日09:30）を追加し、各タスクの処理内容を記載。Get-ScheduledTask で登録内容を確認のうえ反映。削除コマンドにも3件を追加。*
+*2026年12月18日更新：Obsidian Vault の Gドライブ移動に伴いパスを変更。場所の設定を .env の OBSIDIAN_VAULT_PATH に一本化（vault_config.py を追加）。*

@@ -29,7 +29,8 @@ from datetime import datetime, timezone, timedelta
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-VAULT = Path(r"C:\Users\taisei10\Documents\Obsidian Vault")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vault_config import VAULT, file_date, vault_problem  # 場所は x-briefing/.env の OBSIDIAN_VAULT_PATH
 SCRIPT_DIR = Path(__file__).parent
 OUTPUT_DIR = SCRIPT_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -257,6 +258,9 @@ def check_staleness() -> list:
 
 def check_input_starvation() -> list:
     """Vaultに人間由来のノートが入っているか（配管が動いていても水が無い状態の検知）。"""
+    problem = vault_problem(complete=True)
+    if problem:
+        return [f"❌ {problem}"]
     try:
         cutoff = datetime.now(JST) - timedelta(days=INPUT_STARVE_DAYS)
         pat = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])")
@@ -274,7 +278,7 @@ def check_input_starvation() -> list:
                     except ValueError:
                         when = None
                 if when is None:
-                    when = datetime.fromtimestamp(p.stat().st_ctime, JST)
+                    when = file_date(p)
                 if when >= cutoff:
                     count += 1
         if count < MIN_HUMAN_NOTES:
