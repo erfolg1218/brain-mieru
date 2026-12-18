@@ -38,6 +38,10 @@ NOTION_X_DB_ID = os.getenv("NOTION_DATABASE_ID")
 ACCOUNTS_XLSX = Path(__file__).parent / "accounts.xlsx"
 MAX_TWEETS_PER_ACCOUNT = 5
 
+# X ログインセッション（login_x.py で生成）。
+# 2026年6月頃から X は未ログイン閲覧をほぼ遮断しており、これが無いと全アカウント0件になる。
+AUTH_STATE = Path(__file__).parent / "auth.json"
+
 
 def load_accounts() -> list[dict]:
     """accounts.xlsx から active=true のアカウントを読み込む"""
@@ -74,7 +78,7 @@ def scrape_tweets(account: str, hours: int = 24) -> list[dict]:
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(
+        ctx_options = dict(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -83,9 +87,14 @@ def scrape_tweets(account: str, hours: int = 24) -> list[dict]:
             viewport={"width": 1280, "height": 900},
             locale="ja-JP",
         )
-        page = ctx.new_page()
+        # ログインセッションがあれば適用（無ければ従来どおり未ログインで試行）
+        if AUTH_STATE.exists():
+            ctx_options["storage_state"] = str(AUTH_STATE)
 
         try:
+            # auth.json が壊れているとここで例外になるので、取得失敗として扱う（全体は止めない）
+            ctx = browser.new_context(**ctx_options)
+            page = ctx.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             # ツイートが読み込まれるまで待機（ログイン壁が出る場合もある）
             try:
@@ -206,12 +215,16 @@ def analyze_with_claude(tweets: list[dict]) -> list[dict]:
 {tweets_text}"""
 
     response = client.messages.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5",
         max_tokens=4096,
         messages=[{"role": "user", "content": prompt}],
     )
 
-    raw = response.content[0].text.strip()
+    # Sonnet 5 は thinking ブロックを混ぜて返すため、content[0] が text とは限らない。
+    # text ブロックだけを拾う（これを怠ると AttributeError で毎回落ちる）。
+    raw = "\n".join(
+        b.text for b in response.content if getattr(b, "type", None) == "text"
+    ).strip()
 
     # JSON 部分を抽出（```json ... ``` 対応）
     json_match = re.search(r"\[.*\]", raw, re.DOTALL)
@@ -442,7 +455,16 @@ def main():
     print(f"\n📊 合計 {len(tweets)} 件のツイートを取得\n")
 
     if not tweets:
-        msg = f"📡 Xブリーフィング {now.strftime('%Y-%m-%d %H:%M')}\n\n直近24時間の投稿はありませんでした。"
+        # 監視アカウント全件で0件は「投稿が無い」のではなく取得障害の可能性が極めて高い。
+        # 無難な平常通知でごまかさず、警報として通知する（サイレント故障防止）。
+        if AUTH_STATE.exists():
+            cause = "auth.json のログインセッションが失効したか、ファイルが壊れている可能性があります。login_x.py を再実行してください。"
+        else:
+            cause = "auth.json が未作成です。login_x.py を一度実行してログインセッションを保存してください。"
+        msg = (
+            f"⚠️ Xブリーフィング障害 {now.strftime('%Y-%m-%d %H:%M')}\n\n"
+            f"全{len(accounts)}アカウントで取得0件でした。\n{cause}"
+        )
         send_line_push(msg)
         save_markdown(msg, now)
         return
