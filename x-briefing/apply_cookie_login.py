@@ -22,6 +22,10 @@ MAIN = HERE / "main.py"
 BAK = HERE / "main.py.bak"
 IMPORT_LINE = "from x_auth import open_x_context, AuthError, notify_auth_error"
 
+# パターンB: ctx_options["storage_state"] = ...  →  ctx = browser.new_context(**ctx_options)
+KW_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<ctx>\w+)\s*=\s*(?P<browser>\w+)\.new_context\(\*\*(?P<opts>\w+)\)\s*$"
+)
 CTX_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?P<ctx>\w+)\s*=\s*(?P<browser>\w+)\.new_context\((?P<args>.*storage_state.*)\)\s*$"
 )
@@ -43,6 +47,16 @@ def main() -> None:
 
     lines = text.splitlines()
     hits = [i for i, line in enumerate(lines) if CTX_RE.match(line)]
+    path_arg = ""
+    if not hits:
+        kw_hits = [i for i, line in enumerate(lines) if KW_RE.match(line)]
+        if len(kw_hits) == 1:
+            opts = KW_RE.match(lines[kw_hits[0]])["opts"]
+            ss_re = re.compile(rf"""^\s*{opts}\[["']storage_state["']\]\s*=\s*(?P<expr>.+?)\s*$""")
+            exprs = [ss_re.match(l)["expr"] for l in lines if ss_re.match(l)]
+            if len(exprs) == 1:
+                hits = kw_hits
+                path_arg = f", {exprs[0]}"
     if len(hits) != 1:
         print(f"[NG] 置き換える行が {len(hits)} か所見つかりました（1か所のはず）。main.py は変更していません。")
         for i, line in enumerate(lines):
@@ -59,12 +73,12 @@ def main() -> None:
 
     # 2. 置き換え
     i = hits[0]
-    m = CTX_RE.match(lines[i])
+    m = CTX_RE.match(lines[i]) or KW_RE.match(lines[i])
     ind, ctx, br = m["indent"], m["ctx"], m["browser"]
     step = "    " if "\t" not in ind else "\t"
     lines[i:i + 1] = [
         f"{ind}try:",
-        f"{ind}{step}{ctx} = open_x_context({br})  # auth.json を読む＋ログイン確認",
+        f"{ind}{step}{ctx} = open_x_context({br}{path_arg})  # auth.json を読む＋ログイン確認",
         f"{ind}except AuthError as e:",
         f"{ind}{step}notify_auth_error(str(e))  # LINE に「Cookieを更新して make_auth.py を実行」",
         f"{ind}{step}{br}.close()",

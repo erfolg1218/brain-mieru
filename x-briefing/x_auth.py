@@ -41,8 +41,9 @@ class AuthError(Exception):
 # ---------------------------------------------------------------------------
 # auth.json の読み込み・チェック（ネット接続なしでできる確認）
 # ---------------------------------------------------------------------------
-def load_storage_state(path: Path = AUTH_PATH) -> dict:
+def load_storage_state(path=AUTH_PATH) -> dict:
     """auth.json を読み込み、必要なCookieが揃っていて期限内かを確認して返す。"""
+    path = Path(path)
     if not path.exists():
         raise AuthError(f"{path.name} が見つかりません。")
 
@@ -113,12 +114,13 @@ def check_logged_in(context, timeout_sec: float = 25) -> None:
         page.close()
 
 
-def open_x_context(browser, path: Path = AUTH_PATH, verify: bool = True, save_back: bool = True):
+def open_x_context(browser, path=AUTH_PATH, verify: bool = True, save_back: bool = True):
     """
     main.py 用：auth.json を読み、ログイン済みのコンテキストを返す。
     使えない場合は AuthError を投げる。
     save_back=True なら確認後の最新Cookie（ct0の更新など）を auth.json に書き戻す。
     """
+    path = Path(path)
     state = load_storage_state(path)
     context = new_x_context(browser, state)
     if verify:
