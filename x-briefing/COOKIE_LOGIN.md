@@ -101,6 +101,8 @@ main.py は毎回、最初に auth.json でログインできるか確認する�
 
 ## 4. main.py への組み込み（初回だけ）
 
+`python apply_cookie_login.py` を実行すると、以下の書き換えを自動で行う（先に main.py.bak へバックアップ）。手で直す場合は次のとおり。
+
 main.py の中で `browser.new_context(storage_state="auth.json")` のように auth.json を読んでいる行を、次のように置き換える。
 
 ```python
