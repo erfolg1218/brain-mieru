@@ -13,7 +13,7 @@ brain-mieruプロジェクトにおけるXブリーフィングシステムの�
 
 ```
 監視アカウント（accounts.xlsx）
-        ↓  Playwright でX巡回（非ログイン・headless）
+        ↓  Playwright でX巡回（auth.json のCookieでログイン・headless）
         ↓  直近24時間以内の投稿を最大5件取得
         ↓  Claude API で日本語要約・重要度判定（高/中/低）
         ↓
@@ -34,6 +34,10 @@ C:\Users\taisei10\Desktop\brain-mieru\x-briefing\
 ├── main.py         ← メインスクリプト（268行）
 ├── accounts.xlsx   ← 監視アカウントリスト（ここを編集）
 ├── .env            ← APIキー（gitignore済み・絶対コミットしない）
+├── make_auth.py    ← .env の X_AUTH_TOKEN / X_CT0 から auth.json を生成
+├── x_auth.py       ← auth.json 読込・ログイン確認・LINE通知の共通部品
+├── auth.json       ← ログイン状態（gitignore済み・絶対コミットしない）
+├── COOKIE_LOGIN.md ← Chrome から Cookie をコピーする手順
 ├── run.bat         ← タスクスケジューラ用
 └── output\         ← 取得データ保存先
     ├── YYYY-MM-DD-morning.md
@@ -47,6 +51,8 @@ LINE_CHANNEL_ACCESS_TOKEN=...
 LINE_USER_ID=...
 NOTION_API_KEY=ntn_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 NOTION_DATABASE_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # X情報DB
+X_AUTH_TOKEN=...   # 普段のChromeのXのCookie auth_token
+X_CT0=...          # 同 ct0
 ```
 
 ---
@@ -174,6 +180,10 @@ python main.py
 
 ## 既知の制約・注意事項
 
+- **Xログインは Cookie 方式**（Chrome for Testing でのログインはXに制限されたため廃止）
+  - 普段のChromeの auth_token / ct0 → .env → `python make_auth.py` → auth.json
+  - main.py は起動時にログイン確認。ダメならLINEに「Cookieを更新して make_auth.py を実行」と通知して中止
+  - 手順は x-briefing/COOKIE_LOGIN.md
 - **非ログイン状態だと一部アカウントで取得失敗**
   - @yanagi_shiftaiはログイン壁で現在取得不可
   - 対処：active=falseで無効化 or 将来的にログイン対応
@@ -201,7 +211,7 @@ python main.py
 
 ## 応用編（未着手）
 
-- [ ] ログイン対応（@yanagi_shiftaiなどの取得失敗アカウント解消）
+- [x] ログイン対応（Cookie方式・make_auth.py）
 - [ ] カテゴリ別に別LINEチャンネルで通知
 - [ ] 重要度「高」のみ即時通知する緊急モード
 

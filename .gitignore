@@ -14,3 +14,6 @@ __pycache__/
 
 # Claude Code ローカル設定
 .claude/
+
+# X ログイン状態（Cookie入り・コミット禁止）
+auth.json
